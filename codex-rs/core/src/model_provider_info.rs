@@ -102,6 +102,38 @@ impl ModelProviderInfo {
         client: &'a reqwest::Client,
         auth: &Option<CodexAuth>,
     ) -> crate::error::Result<reqwest::RequestBuilder> {
+        // Special handling for Azure endpoints:
+        //  - If AAD env vars are present, fetch a bearer token via client credentials
+        //  - Else if `env_key` is set, send it via `api-key` header
+        //  - Else fall back to any provided bearer auth
+        if self.looks_like_azure_endpoint() {
+            let url = self.get_full_url(auth);
+            let mut builder = client.post(url);
+
+            match azure_access_token().await {
+                Ok(Some(tok)) => {
+                    builder = builder.bearer_auth(tok);
+                }
+                Ok(None) => {
+                    if let Some(key) = self.api_key()? {
+                        builder = builder.header("api-key", key);
+                    } else if let Some(auth) = auth.as_ref() {
+                        builder = builder.bearer_auth(auth.get_token().await?);
+                    }
+                }
+                Err(e) => {
+                    if let Some(key) = self.api_key()? {
+                        builder = builder.header("api-key", key);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+
+            return Ok(self.apply_http_headers(builder));
+        }
+
+        // Default behavior for non-Azure providers.
         let effective_auth = match self.api_key() {
             Ok(Some(key)) => Some(CodexAuth::from_api_key(&key)),
             Ok(None) => auth.clone(),
@@ -115,13 +147,10 @@ impl ModelProviderInfo {
         };
 
         let url = self.get_full_url(&effective_auth);
-
         let mut builder = client.post(url);
-
         if let Some(auth) = effective_auth.as_ref() {
             builder = builder.bearer_auth(auth.get_token().await?);
         }
-
         Ok(self.apply_http_headers(builder))
     }
 
@@ -174,6 +203,17 @@ impl ModelProviderInfo {
         self.base_url
             .as_ref()
             .map(|base| matches_azure_responses_base_url(base))
+            .unwrap_or(false)
+    }
+
+    /// Looser detection that covers both Responses and Chat endpoints for Azure.
+    fn looks_like_azure_endpoint(&self) -> bool {
+        if self.name.eq_ignore_ascii_case("azure") {
+            return true;
+        }
+        self.base_url
+            .as_ref()
+            .map(|base| matches_azure_base_url(base))
             .unwrap_or(false)
     }
 
@@ -354,6 +394,130 @@ fn matches_azure_responses_base_url(base_url: &str) -> bool {
         "azurefd.",
     ];
     AZURE_MARKERS.iter().any(|marker| base.contains(marker))
+}
+
+fn matches_azure_base_url(base_url: &str) -> bool {
+    let base = base_url.to_ascii_lowercase();
+    const AZURE_MARKERS: [&str; 6] = [
+        "openai.azure.",
+        "cognitiveservices.azure.",
+        "aoai.azure.",
+        "azure-api.",
+        "azurefd.",
+        ".azure.com/openai",
+    ];
+    AZURE_MARKERS.iter().any(|marker| base.contains(marker))
+}
+
+// Lightweight Azure AAD token fetcher using client credentials.
+// Reads env vars AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET.
+// Scope defaults to https://cognitiveservices.azure.com/.default unless AZURE_OPENAI_SCOPE is set.
+async fn azure_access_token() -> crate::error::Result<Option<String>> {
+    use std::sync::OnceLock;
+    use tokio::sync::Mutex;
+
+    #[derive(Clone)]
+    struct CachedToken {
+        token: String,
+        exp_unix: u64,
+    }
+
+    #[derive(Hash, Eq, PartialEq, Clone)]
+    struct CacheKey {
+        tenant: String,
+        client_id: String,
+        scope: String,
+    }
+
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<CacheKey, CachedToken>>> =
+        OnceLock::new();
+
+    let tenant = match std::env::var("AZURE_TENANT_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let client_id = match std::env::var("AZURE_CLIENT_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let client_secret = match std::env::var("AZURE_CLIENT_SECRET")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let scope = std::env::var("AZURE_OPENAI_SCOPE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://cognitiveservices.azure.com/.default".to_string());
+
+    let key = CacheKey {
+        tenant: tenant.clone(),
+        client_id: client_id.clone(),
+        scope: scope.clone(),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Default::default()));
+    if let Some(entry) = cache.lock().await.get(&key).cloned() {
+        if entry.exp_unix.saturating_sub(60) > now {
+            return Ok(Some(entry.token));
+        }
+    }
+
+    let token_url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+    let body = [
+        ("grant_type", "client_credentials"),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
+        ("scope", scope.as_str()),
+    ];
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(token_url)
+        .form(&body)
+        .send()
+        .await
+        .map_err(crate::error::CodexErr::Reqwest)?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(crate::error::CodexErr::UnexpectedStatus(status, text));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AadToken {
+        access_token: String,
+        expires_in: u64,
+    }
+
+    let token = resp
+        .json::<AadToken>()
+        .await
+        .map_err(crate::error::CodexErr::Reqwest)?;
+
+    let exp = now + token.expires_in;
+    cache.lock().await.insert(
+        key,
+        CachedToken {
+            token: token.access_token.clone(),
+            exp_unix: exp,
+        },
+    );
+    Ok(Some(token.access_token))
 }
 
 #[cfg(test)]
